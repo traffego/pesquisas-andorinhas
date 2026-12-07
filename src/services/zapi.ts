@@ -1,4 +1,4 @@
-import { type ConfigZApi, type Participante } from './db'
+import { dbService, type ConfigZApi, type Participante, type ProvedorWhatsApp } from './db'
 
 export interface EnvioResultado {
   sucesso: boolean
@@ -200,8 +200,18 @@ export class ZApiService {
   static async enviarTexto(
     config: ConfigZApi,
     phone: string,
-    message: string
+    message: string,
+    provedorAtivo?: ProvedorWhatsApp
   ): Promise<EnvioResultado> {
+    // Trava estrita de exclusividade entre provedores
+    const provedor = provedorAtivo ?? (await dbService.getConfigWhatsAppSistema())?.provedor_ativo ?? 'zapi'
+    if (provedor !== 'zapi') {
+      return {
+        sucesso: false,
+        erro: 'Envio pela Z-API bloqueado: o provedor ativo no sistema é Meta Oficial (Coexy).'
+      }
+    }
+
     const formattedPhone = this.formatarTelefone(phone)
 
     if (formattedPhone.length < 12) {

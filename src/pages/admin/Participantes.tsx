@@ -6,9 +6,15 @@ import {
   type Pesquisa, 
   type Participante, 
   type ParticipanteComStatus, 
-  type ConfigZApi 
+  type ConfigZApi,
+  type ConfigWhatsAppSistema,
+  type CoexyTemplateParamMap,
+  type ContatoJanela24h,
+  type ProvedorWhatsApp
 } from '../../services/db'
 import { ZApiService } from '../../services/zapi'
+import { CoexyService, type MetaTemplate } from '../../services/coexy'
+import { CoexyTemplateSelector } from '../../components/whatsapp/CoexyTemplateSelector'
 import { 
   Users, 
   Search, 
@@ -27,7 +33,9 @@ import {
   RotateCcw,
   History,
   CheckCheck,
-  RefreshCw
+  RefreshCw,
+  ShieldCheck,
+  Radio
 } from 'lucide-react'
 import * as XLSX from 'xlsx'
 
@@ -36,6 +44,10 @@ export const Participantes: React.FC = () => {
   const [objetos, setObjetos] = useState<Objeto[]>([])
   const [pesquisas, setPesquisas] = useState<Pesquisa[]>([])
   const [configZApi, setConfigZApi] = useState<ConfigZApi | null>(null)
+  const [configSistema, setConfigSistema] = useState<ConfigWhatsAppSistema | null>(null)
+  const provedorAtivo: ProvedorWhatsApp = configSistema?.provedor_ativo || 'zapi'
+  const [metaTemplates, setMetaTemplates] = useState<MetaTemplate[]>([])
+  const [carregandoMetaTemplates, setCarregandoMetaTemplates] = useState(false)
   const [loading, setLoading] = useState(true)
 
   // Filtros
@@ -63,23 +75,52 @@ export const Participantes: React.FC = () => {
   const [msgIndividual, setMsgIndividual] = useState('')
   const [enviandoIndividual, setEnviandoIndividual] = useState(false)
   const [statusEnvioIndividual, setStatusEnvioIndividual] = useState<{ sucesso?: boolean; msg?: string } | null>(null)
+  const [coexyModoIndividual, setCoexyModoIndividual] = useState<'template' | 'text'>('template')
+  const [coexyTplNameInd, setCoexyTplNameInd] = useState('')
+  const [coexyTplLangInd, setCoexyTplLangInd] = useState('pt_BR')
+  const [coexyTplParamsInd, setCoexyTplParamsInd] = useState<CoexyTemplateParamMap[]>([])
+  const [janela24hInd, setJanela24hInd] = useState<ContatoJanela24h | null>(null)
+  const [verificandoJanela24h, setVerificandoJanela24h] = useState(false)
 
   useEffect(() => {
     carregarDadosIniciais()
   }, [])
 
+  const carregarMetaTemplates = async () => {
+    setCarregandoMetaTemplates(true)
+    try {
+      const lista = await CoexyService.listTemplates()
+      setMetaTemplates(lista)
+    } catch (err) {
+      console.warn('Erro ao carregar templates Meta:', err)
+    } finally {
+      setCarregandoMetaTemplates(false)
+    }
+  }
+
   const carregarDadosIniciais = async () => {
     setLoading(true)
     try {
-      const [objs, pesqs, zcfg] = await Promise.all([
+      const [objs, pesqs, zcfg, sysCfg] = await Promise.all([
         dbService.getObjetos(),
         dbService.getPesquisas(),
-        dbService.getConfigZApi()
+        dbService.getConfigZApi(),
+        dbService.getConfigWhatsAppSistema()
       ])
       setObjetos(objs)
       setPesquisas(pesqs)
       if (zcfg) {
         setConfigZApi(zcfg)
+      }
+      if (sysCfg) {
+        setConfigSistema(sysCfg)
+        if (
+          sysCfg.provedor_ativo === 'coexy' &&
+          sysCfg.coexy_waba_id &&
+          sysCfg.coexy_channel_token_configurado
+        ) {
+          carregarMetaTemplates()
+        }
       }
       await carregarParticipantes()
     } catch (err) {
@@ -225,14 +266,152 @@ export const Participantes: React.FC = () => {
     setPartParaEnvio(p)
     setMsgIndividual(msg)
     setStatusEnvioIndividual(null)
+    setJanela24hInd(null)
+
+    if (provedorAtivo === 'coexy') {
+      setCoexyModoIndividual('template')
+      const primeiroAprovado = metaTemplates.find(t => t.status === 'APPROVED') || metaTemplates[0]
+      if (primeiroAprovado) {
+        setCoexyTplNameInd(primeiroAprovado.name)
+        setCoexyTplLangInd(primeiroAprovado.language)
+        const vars = CoexyService.extrairVariaveisBody(primeiroAprovado)
+        setCoexyTplParamsInd(
+          vars.map(v => ({
+            index: v.index,
+            parameterName: v.parameterName,
+            source: v.sugestaoSource,
+          }))
+        )
+      } else {
+        setCoexyTplNameInd('')
+        setCoexyTplLangInd('pt_BR')
+        setCoexyTplParamsInd([])
+        if (configSistema?.coexy_waba_id && configSistema?.coexy_channel_token_configurado) {
+          carregarMetaTemplates()
+        }
+      }
+
+      if (p.telefone) {
+        setVerificandoJanela24h(true)
+        dbService.isContatoJanela24hAberta(p.telefone)
+          .then(janela => {
+            setJanela24hInd(janela)
+            if (janela) {
+              setCoexyModoIndividual('text')
+            }
+          })
+          .catch(() => setJanela24hInd(null))
+          .finally(() => setVerificandoJanela24h(false))
+      }
+    }
+
     setModalEnvioIndividualOpen(true)
   }
 
   const handleEnviarIndividual = async () => {
     if (!partParaEnvio || !partParaEnvio.telefone) return
 
+    const pesq = getPesquisaPorObjeto(partParaEnvio.objeto_id)
+    const link = pesq
+      ? `https://pesquisas-andorinhas.vercel.app/r/${pesq.token}`
+      : 'https://pesquisas-andorinhas.vercel.app/'
+    const nomeCorrida = partParaEnvio.objeto_nome || 'Corrida de Rua'
+
+    // Trava estrita de exclusividade: Coexy ativo nunca envia via Z-API / wa.me
+    if (provedorAtivo === 'coexy') {
+      if (!CoexyService.isCanalPronto(configSistema)) {
+        setStatusEnvioIndividual({
+          sucesso: false,
+          msg: 'Canal Meta Oficial (Coexy) não está conectado/ativo. Configure-o na página WhatsApp & APIs.'
+        })
+        return
+      }
+      if (coexyModoIndividual === 'template' && !coexyTplNameInd) {
+        setStatusEnvioIndividual({
+          sucesso: false,
+          msg: 'Selecione um Template Oficial aprovado na Meta para enviar fora da janela de 24h.'
+        })
+        return
+      }
+      if (coexyModoIndividual === 'text' && !janela24hInd) {
+        setStatusEnvioIndividual({
+          sucesso: false,
+          msg: 'Janela de atendimento de 24h fechada para este contato. Utilize um Template Oficial.'
+        })
+        return
+      }
+      if (coexyModoIndividual === 'text' && !msgIndividual.trim()) {
+        setStatusEnvioIndividual({
+          sucesso: false,
+          msg: 'Digite o texto da mensagem antes de enviar.'
+        })
+        return
+      }
+
+      setEnviandoIndividual(true)
+      setStatusEnvioIndividual(null)
+      try {
+        let bodyParameters: Array<{ type: 'text'; text: string; parameter_name?: string }> = []
+        if (coexyModoIndividual === 'template') {
+          const tplObj = metaTemplates.find(
+            t => t.name === coexyTplNameInd && t.language === coexyTplLangInd
+          )
+          bodyParameters = tplObj
+            ? CoexyService.montarParametrosTemplate(tplObj, coexyTplParamsInd, partParaEnvio, link, nomeCorrida)
+            : coexyTplParamsInd
+                .slice()
+                .sort((a, b) => a.index - b.index)
+                .map(mp => ({
+                  type: 'text' as const,
+                  text: CoexyService.resolverValorVariavel(mp.source, partParaEnvio, link, nomeCorrida, mp.fixedValue),
+                  ...(mp.parameterName ? { parameter_name: mp.parameterName } : {}),
+                }))
+        }
+
+        const res = await CoexyService.enviarMensagem({
+          telefone: partParaEnvio.telefone,
+          modo: coexyModoIndividual,
+          participanteId: partParaEnvio.id,
+          pesquisaId: pesq?.id,
+          objetoId: partParaEnvio.objeto_id,
+          template: coexyModoIndividual === 'template'
+            ? {
+                name: coexyTplNameInd,
+                language: coexyTplLangInd,
+                bodyParameters,
+              }
+            : undefined,
+          textBody: coexyModoIndividual === 'text' ? msgIndividual : undefined,
+          registrarLog: true,
+        })
+
+        if (res.sucesso) {
+          setParticipantes(prev => prev.map(item => {
+            if (item.id === partParaEnvio.id) {
+              return {
+                ...item,
+                ja_notificado: true,
+                notificado_em: new Date().toISOString(),
+                status_whatsapp: 'enviado'
+              }
+            }
+            return item
+          }))
+          setStatusEnvioIndividual({ sucesso: true, msg: 'Mensagem enviada pela API Oficial Meta (Coexy)!' })
+          setTimeout(() => setModalEnvioIndividualOpen(false), 1500)
+        } else {
+          setStatusEnvioIndividual({ sucesso: false, msg: res.erro || 'Falha ao enviar mensagem pelo Coexy.' })
+        }
+      } catch (err: any) {
+        setStatusEnvioIndividual({ sucesso: false, msg: err.message })
+      } finally {
+        setEnviandoIndividual(false)
+      }
+      return
+    }
+
     if (!ZApiService.isConfigValida(configZApi)) {
-      // Fallback para link wa.me
+      // Fallback para link wa.me (apenas quando Z-API está ativa mas sem credenciais)
       const url = ZApiService.gerarLinkWaMe(partParaEnvio.telefone, msgIndividual)
       window.open(url, '_blank')
       setModalEnvioIndividualOpen(false)
@@ -242,10 +421,9 @@ export const Participantes: React.FC = () => {
     setEnviandoIndividual(true)
     setStatusEnvioIndividual(null)
     try {
-      const res = await ZApiService.enviarTexto(configZApi!, partParaEnvio.telefone, msgIndividual)
+      const res = await ZApiService.enviarTexto(configZApi!, partParaEnvio.telefone, msgIndividual, 'zapi')
       if (res.sucesso) {
         // Registra o disparo na base para monitoramento do Webhook e histórico/timeline
-        const pesq = getPesquisaPorObjeto(partParaEnvio.objeto_id)
         try {
           await dbService.registrarDisparo({
             participanteId: partParaEnvio.id,
@@ -253,6 +431,7 @@ export const Participantes: React.FC = () => {
             objetoId: partParaEnvio.objeto_id,
             telefone: partParaEnvio.telefone,
             status: 'enviado',
+            provedor: 'zapi',
             messageId: res.messageId,
             zaapId: res.zaapId
           })
@@ -316,7 +495,8 @@ export const Participantes: React.FC = () => {
             <Users className="h-7 w-7 text-primary" /> Participantes & Inscritos
           </h1>
           <p className="text-muted-foreground text-sm mt-0.5">
-            Gerencie a base de corredores, acompanhe adesão e envie pesquisas via WhatsApp com Z-API.
+            Gerencie a base de corredores, acompanhe adesão e envie pesquisas via{' '}
+            {provedorAtivo === 'coexy' ? 'API Oficial Meta (Coexy)' : 'Z-API'}.
           </p>
         </div>
 
@@ -326,7 +506,7 @@ export const Participantes: React.FC = () => {
             className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-xl border border-border bg-card hover:bg-muted text-sm font-semibold text-foreground transition-all cursor-pointer shadow-sm"
           >
             <MessageSquare className="h-4 w-4 text-emerald-500" />
-            <span>WhatsApp & Disparos</span>
+            <span>WhatsApp ({provedorAtivo === 'coexy' ? 'Meta Oficial' : 'Z-API'})</span>
           </Link>
 
           <button
@@ -748,7 +928,7 @@ export const Participantes: React.FC = () => {
       {/* MODAL 2: ENVIO INDIVIDUAL */}
       {modalEnvioIndividualOpen && partParaEnvio && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-fade-in">
-          <div className="w-full max-w-md rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4">
+          <div className={`w-full ${provedorAtivo === 'coexy' ? 'max-w-lg max-h-[90vh] overflow-y-auto' : 'max-w-md'} rounded-3xl border border-border bg-card p-6 shadow-2xl space-y-4`}>
             <div className="flex items-center justify-between border-b border-border pb-3">
               <div>
                 <h3 className="text-base font-black text-foreground flex items-center gap-2">
@@ -762,20 +942,133 @@ export const Participantes: React.FC = () => {
             </div>
 
             <div className="space-y-3 text-xs">
-              <div className="bg-muted/40 p-3 rounded-xl border border-border flex items-center justify-between">
-                <span>Telefone de Envio:</span>
-                <strong className="font-mono text-foreground font-bold">{partParaEnvio.telefone}</strong>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="bg-muted/40 px-3 py-2 rounded-xl border border-border flex items-center gap-2">
+                  <span className="text-muted-foreground">Telefone:</span>
+                  <strong className="font-mono text-foreground font-bold">{partParaEnvio.telefone}</strong>
+                </div>
+                <span className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border font-bold text-[11px] ${
+                  provedorAtivo === 'coexy'
+                    ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-blue-500/10 border-blue-500/30 text-blue-700 dark:text-blue-300'
+                }`}>
+                  <Radio className="h-3.5 w-3.5" />
+                  {provedorAtivo === 'coexy' ? 'Meta Oficial (Coexy)' : 'Z-API'}
+                </span>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold uppercase text-muted-foreground mb-1">Mensagem a ser enviada:</label>
-                <textarea
-                  rows={4}
-                  value={msgIndividual}
-                  onChange={e => setMsgIndividual(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-foreground text-xs focus:ring-2 focus:ring-primary/20"
-                />
-              </div>
+              {provedorAtivo === 'coexy' ? (
+                <div className="space-y-3">
+                  {!CoexyService.isCanalPronto(configSistema) && (
+                    <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2">
+                      <span>Canal Coexy ainda não conectado.</span>
+                      <Link to="/admin/whatsapp" className="underline font-bold shrink-0">
+                        Configurar
+                      </Link>
+                    </div>
+                  )}
+
+                  {/* Status da Janela 24h + Seletor Template vs Texto Livre */}
+                  <div className="p-3 rounded-xl bg-muted/40 border border-border space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-foreground flex items-center gap-1.5">
+                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                        Regra Janela 24h Meta:
+                      </span>
+                      {verificandoJanela24h ? (
+                        <span className="text-muted-foreground">Verificando...</span>
+                      ) : janela24hInd ? (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold">
+                          Aberta até {new Date(janela24hInd.janela_aberta_ate).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      ) : (
+                        <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-700 dark:text-amber-300 font-bold">
+                          Fechada (exige Template)
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setCoexyModoIndividual('template')}
+                        className={`px-3 py-2 rounded-xl border font-bold text-center cursor-pointer transition-all ${
+                          coexyModoIndividual === 'template'
+                            ? 'bg-primary text-primary-foreground border-primary'
+                            : 'bg-card border-border text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Template Oficial
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!janela24hInd}
+                        onClick={() => setCoexyModoIndividual('text')}
+                        className={`px-3 py-2 rounded-xl border font-bold text-center transition-all ${
+                          coexyModoIndividual === 'text'
+                            ? 'bg-primary text-primary-foreground border-primary'
+                            : 'bg-card border-border text-muted-foreground'
+                        } ${!janela24hInd ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:text-foreground'}`}
+                      >
+                        Texto Livre (24h)
+                      </button>
+                    </div>
+                  </div>
+
+                  {coexyModoIndividual === 'template' ? (
+                    <CoexyTemplateSelector
+                      templates={metaTemplates}
+                      carregandoTemplates={carregandoMetaTemplates}
+                      onRecarregarTemplates={carregarMetaTemplates}
+                      selectedTemplateName={coexyTplNameInd}
+                      selectedTemplateLanguage={coexyTplLangInd}
+                      paramsMap={coexyTplParamsInd}
+                      onSelectTemplate={(tpl) => {
+                        setCoexyTplNameInd(tpl.name)
+                        setCoexyTplLangInd(tpl.language)
+                        const vars = CoexyService.extrairVariaveisBody(tpl)
+                        setCoexyTplParamsInd(
+                          vars.map(v => ({
+                            index: v.index,
+                            parameterName: v.parameterName,
+                            source: v.sugestaoSource,
+                          }))
+                        )
+                      }}
+                      onChangeParamsMap={setCoexyTplParamsInd}
+                      participantePreview={partParaEnvio}
+                      linkPesquisaPreview={
+                        getPesquisaPorObjeto(partParaEnvio.objeto_id)?.token
+                          ? `https://pesquisas-andorinhas.vercel.app/r/${getPesquisaPorObjeto(partParaEnvio.objeto_id)?.token}`
+                          : 'https://pesquisas-andorinhas.vercel.app/'
+                      }
+                      nomeCorridaPreview={partParaEnvio.objeto_nome || 'Corrida de Rua'}
+                    />
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-bold uppercase text-muted-foreground mb-1">
+                        Texto Livre (dentro da janela de 24h):
+                      </label>
+                      <textarea
+                        rows={4}
+                        value={msgIndividual}
+                        onChange={e => setMsgIndividual(e.target.value)}
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-foreground text-xs focus:ring-2 focus:ring-primary/20"
+                      />
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-bold uppercase text-muted-foreground mb-1">Mensagem a ser enviada:</label>
+                  <textarea
+                    rows={4}
+                    value={msgIndividual}
+                    onChange={e => setMsgIndividual(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-foreground text-xs focus:ring-2 focus:ring-primary/20"
+                  />
+                </div>
+              )}
 
               {statusEnvioIndividual && (
                 <div className={`p-3 rounded-xl text-xs font-semibold flex items-center gap-2 ${

@@ -66,6 +66,65 @@ export interface ParticipanteComStatus extends Participante {
   lido_em?: string | null
 }
 
+export type ProvedorWhatsApp = 'zapi' | 'coexy'
+
+export type CoexyVariavelSource =
+  | 'primeiro_nome'
+  | 'nome'
+  | 'corrida'
+  | 'link'
+  | 'distancia'
+  | 'peito'
+  | 'fixo'
+
+export interface CoexyTemplateParamMap {
+  index: number
+  parameterName?: string
+  source: CoexyVariavelSource
+  fixedValue?: string
+}
+
+export interface ConfigWhatsAppSistema {
+  id: string
+  provedor_ativo: ProvedorWhatsApp
+  coexy_api_key_configurada: boolean
+  coexy_api_key_hint?: string | null
+  coexy_channel_token_configurado: boolean
+  coexy_hmac_secret_configurado: boolean
+  coexy_channel_id?: string | null
+  coexy_channel_name?: string | null
+  coexy_channel_status?: 'pending' | 'active' | 'disconnected' | 'suspended' | null
+  coexy_connect_url?: string | null
+  coexy_display_phone_number?: string | null
+  coexy_phone_number_id?: string | null
+  coexy_waba_id?: string | null
+  coexy_channel_token_expires_at?: string | null
+  coexy_coexistence_enabled?: boolean
+  coexy_sync_deadline?: string | null
+  coexy_contacts_sync_requested_at?: string | null
+  coexy_history_sync_requested_at?: string | null
+  coexy_verification_status?: string | null
+  coexy_verification_url?: string | null
+  coexy_payment_configured?: boolean | null
+  coexy_quality_rating?: string | null
+  coexy_messaging_limit_tier?: string | null
+  coexy_health_state?: string | null
+  coexy_webhook_id?: string | null
+  coexy_webhook_url?: string | null
+  coexy_webhook_ativo?: boolean
+  coexy_updated_at?: string | null
+  updated_at?: string | null
+}
+
+export interface ContatoJanela24h {
+  telefone: string
+  phone_number_id?: string | null
+  nome_perfil?: string | null
+  ultimo_wamid?: string | null
+  ultima_mensagem_recebida_em: string
+  janela_aberta_ate: string
+}
+
 export interface DisparoLog {
   id: string
   campanha_id?: string | null
@@ -74,11 +133,15 @@ export interface DisparoLog {
   objeto_id: string
   telefone: string
   status: 'enviado' | 'entregue' | 'lido' | 'erro'
+  provedor?: ProvedorWhatsApp
   message_id?: string
   zaap_id?: string
   erro?: string
   entregue_em?: string | null
   lido_em?: string | null
+  pricing_category?: string | null
+  billable?: boolean | null
+  pricing_type?: string | null
   created_at?: string
   participante?: {
     id?: string
@@ -101,6 +164,10 @@ export interface CampanhaDisparo {
   mensagem_texto: string
   filtro_publico: 'todos' | 'pendentes' | 'nao_lidos' | 'custom'
   perfil_seguranca?: 'rapido' | 'moderado' | 'ultra_seguro'
+  provedor?: ProvedorWhatsApp
+  coexy_template_name?: string | null
+  coexy_template_language?: string | null
+  coexy_template_params?: CoexyTemplateParamMap[]
   status: 'rascunho' | 'enviando' | 'pausado' | 'concluido'
   total_destinatarios: number
   enviados_count: number
@@ -586,6 +653,77 @@ export const dbService = {
     if (error) throw error
   },
 
+  // --- CONFIGURAÇÃO GLOBAL DE APIS WHATSAPP (EXCLUSIVO Z-API vs COEXY) ---
+  async getConfigWhatsAppSistema(): Promise<ConfigWhatsAppSistema | null> {
+    const { data, error } = await supabase
+      .from('config_whatsapp_sistema')
+      .select('*')
+      .limit(1)
+      .maybeSingle()
+    if (error) {
+      console.warn('Configuração multi-API WhatsApp indisponível:', error.message)
+      return null
+    }
+    return data
+  },
+
+  async setProvedorWhatsAppAtivo(provedor: ProvedorWhatsApp): Promise<ConfigWhatsAppSistema> {
+    const current = await this.getConfigWhatsAppSistema()
+    if (!current) {
+      throw new Error('Tabela config_whatsapp_sistema não encontrada. Execute a migração SQL do Coexy no Supabase.')
+    }
+    const { data, error } = await supabase
+      .from('config_whatsapp_sistema')
+      .update({
+        provedor_ativo: provedor,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', current.id)
+      .select('*')
+      .single()
+
+    if (error) throw error
+    return data
+  },
+
+  async getJanelas24hAbertas(): Promise<Record<string, ContatoJanela24h>> {
+    const agoraIso = new Date().toISOString()
+    const { data, error } = await supabase
+      .from('whatsapp_contatos_janela')
+      .select('*')
+      .gt('janela_aberta_ate', agoraIso)
+
+    if (error) {
+      return {}
+    }
+
+    const map: Record<string, ContatoJanela24h> = {}
+    ;(data || []).forEach((item: any) => {
+      if (item.telefone) {
+        map[item.telefone] = item
+      }
+    })
+    return map
+  },
+
+  async isContatoJanela24hAberta(telefone: string): Promise<ContatoJanela24h | null> {
+    const digits = (telefone || '').replace(/\D/g, '')
+    if (digits.length < 10) return null
+    const ddi55 = digits.startsWith('55') ? digits : `55${digits}`
+    const agoraIso = new Date().toISOString()
+
+    const { data, error } = await supabase
+      .from('whatsapp_contatos_janela')
+      .select('*')
+      .in('telefone', [ddi55, digits])
+      .gt('janela_aberta_ate', agoraIso)
+      .limit(1)
+      .maybeSingle()
+
+    if (error) return null
+    return data
+  },
+
   // --- CONFIGURAÇÃO Z-API (WHATSAPP) ---
   async getConfigZApi(): Promise<ConfigZApi | null> {
     const { data, error } = await supabase
@@ -707,10 +845,12 @@ export const dbService = {
     objetoId: string
     telefone: string
     status: 'enviado' | 'entregue' | 'lido' | 'erro'
+    provedor?: ProvedorWhatsApp
     campanhaId?: string
     messageId?: string
     zaapId?: string
     erro?: string
+    canalId?: string
   }): Promise<void> {
     const { error } = await supabase.from('disparo_whatsapp_log').insert({
       campanha_id: dados.campanhaId || null,
@@ -719,9 +859,11 @@ export const dbService = {
       objeto_id: dados.objetoId,
       telefone: dados.telefone.replace(/\D/g, ''),
       status: dados.status,
+      provedor: dados.provedor || 'zapi',
       message_id: dados.messageId || null,
       zaap_id: dados.zaapId || null,
-      erro: dados.erro || null
+      erro: dados.erro || null,
+      canal_id: dados.canalId || null
     })
     if (error) {
       console.warn('Erro ao registrar log de disparo:', error)
@@ -838,31 +980,55 @@ export const dbService = {
   },
 
   async saveCampanha(campanha: Partial<CampanhaDisparo>): Promise<CampanhaDisparo> {
-    const dados: any = {
-      objeto_id: campanha.objeto_id,
-      pesquisa_id: campanha.pesquisa_id,
-      nome: campanha.nome,
-      mensagem_texto: campanha.mensagem_texto,
-      filtro_publico: campanha.filtro_publico || 'todos',
-      status: campanha.status || 'rascunho',
-      total_destinatarios: campanha.total_destinatarios ?? 0,
-      enviados_count: campanha.enviados_count ?? 0,
-      entregues_count: campanha.entregues_count ?? 0,
-      lidos_count: campanha.lidos_count ?? 0,
-      respondidos_count: campanha.respondidos_count ?? 0,
-      disparado_em: campanha.disparado_em || null
-    }
-
     if (campanha.id) {
+      const updatePayload: Record<string, any> = {}
+      if (campanha.objeto_id !== undefined) updatePayload.objeto_id = campanha.objeto_id
+      if (campanha.pesquisa_id !== undefined) updatePayload.pesquisa_id = campanha.pesquisa_id
+      if (campanha.nome !== undefined) updatePayload.nome = campanha.nome
+      if (campanha.mensagem_texto !== undefined) updatePayload.mensagem_texto = campanha.mensagem_texto
+      if (campanha.filtro_publico !== undefined) updatePayload.filtro_publico = campanha.filtro_publico
+      if (campanha.perfil_seguranca !== undefined) updatePayload.perfil_seguranca = campanha.perfil_seguranca
+      if (campanha.provedor !== undefined) updatePayload.provedor = campanha.provedor
+      if (campanha.coexy_template_name !== undefined) updatePayload.coexy_template_name = campanha.coexy_template_name
+      if (campanha.coexy_template_language !== undefined) updatePayload.coexy_template_language = campanha.coexy_template_language
+      if (campanha.coexy_template_params !== undefined) updatePayload.coexy_template_params = campanha.coexy_template_params
+      if (campanha.status !== undefined) updatePayload.status = campanha.status
+      if (campanha.total_destinatarios !== undefined) updatePayload.total_destinatarios = campanha.total_destinatarios
+      if (campanha.enviados_count !== undefined) updatePayload.enviados_count = campanha.enviados_count
+      if (campanha.entregues_count !== undefined) updatePayload.entregues_count = campanha.entregues_count
+      if (campanha.lidos_count !== undefined) updatePayload.lidos_count = campanha.lidos_count
+      if (campanha.respondidos_count !== undefined) updatePayload.respondidos_count = campanha.respondidos_count
+      if (campanha.disparado_em !== undefined) updatePayload.disparado_em = campanha.disparado_em
+
       const { data, error } = await supabase
         .from('disparo_campanha')
-        .update(dados)
+        .update(updatePayload)
         .eq('id', campanha.id)
         .select()
         .single()
       if (error) throw error
       return data
     } else {
+      const dados: any = {
+        objeto_id: campanha.objeto_id,
+        pesquisa_id: campanha.pesquisa_id,
+        nome: campanha.nome,
+        mensagem_texto: campanha.mensagem_texto,
+        filtro_publico: campanha.filtro_publico || 'todos',
+        perfil_seguranca: campanha.perfil_seguranca || 'moderado',
+        provedor: campanha.provedor || 'zapi',
+        coexy_template_name: campanha.coexy_template_name || null,
+        coexy_template_language: campanha.coexy_template_language || 'pt_BR',
+        coexy_template_params: campanha.coexy_template_params || [],
+        status: campanha.status || 'rascunho',
+        total_destinatarios: campanha.total_destinatarios ?? 0,
+        enviados_count: campanha.enviados_count ?? 0,
+        entregues_count: campanha.entregues_count ?? 0,
+        lidos_count: campanha.lidos_count ?? 0,
+        respondidos_count: campanha.respondidos_count ?? 0,
+        disparado_em: campanha.disparado_em || null
+      }
+
       const { data, error } = await supabase
         .from('disparo_campanha')
         .insert(dados)

@@ -5,11 +5,18 @@ import {
   type Pesquisa, 
   type ParticipanteComStatus, 
   type ConfigZApi,
+  type ConfigWhatsAppSistema,
+  type CoexyTemplateParamMap,
   type MensagemTemplateObjeto,
   type CampanhaDisparo,
-  type DisparoLog
+  type DisparoLog,
+  type ProvedorWhatsApp
 } from '../../services/db'
 import { ZApiService, type StatusZApiResultado } from '../../services/zapi'
+import { CoexyService, type MetaTemplate } from '../../services/coexy'
+import { PainelGeralApis } from '../../components/whatsapp/PainelGeralApis'
+import { PainelCoexyConfig } from '../../components/whatsapp/PainelCoexyConfig'
+import { CoexyTemplateSelector } from '../../components/whatsapp/CoexyTemplateSelector'
 import { 
   Smartphone, 
   QrCode, 
@@ -40,12 +47,25 @@ import {
   Layers,
   Search,
   ShieldCheck,
-  Coffee
+  Coffee,
+  Sliders,
+  Lock
 } from 'lucide-react'
 import { PERFIS_SEGURANCA, calcularTempoEstimado, type PerfilSegurancaId } from './Campanhas'
 
+const SUPABASE_URL_PUBLIC = import.meta.env.VITE_SUPABASE_URL || 'https://jvthahyjloffkoiroejy.supabase.co'
+
 export const WhatsAppPage: React.FC = () => {
-  const [tabAtiva, setTabAtiva] = useState<'conexao' | 'mensagens' | 'disparos'>('conexao')
+  const [tabAtiva, setTabAtiva] = useState<'geral' | 'zapi' | 'coexy' | 'mensagens' | 'disparos'>('geral')
+
+  // Configuração Global Multi-API & Coexy
+  const [configSistema, setConfigSistema] = useState<ConfigWhatsAppSistema | null>(null)
+  const [migrationPendente, setMigrationPendente] = useState(false)
+  const [metaTemplates, setMetaTemplates] = useState<MetaTemplate[]>([])
+  const [carregandoMetaTemplates, setCarregandoMetaTemplates] = useState(false)
+  const [coexyTplNameNova, setCoexyTplNameNova] = useState('')
+  const [coexyTplLangNova, setCoexyTplLangNova] = useState('pt_BR')
+  const [coexyTplParamsNova, setCoexyTplParamsNova] = useState<CoexyTemplateParamMap[]>([])
 
   // Dados do sistema
   const [objetos, setObjetos] = useState<Objeto[]>([])
@@ -53,6 +73,8 @@ export const WhatsAppPage: React.FC = () => {
   const [configZApi, setConfigZApi] = useState<ConfigZApi | null>(null)
   const [templates, setTemplates] = useState<MensagemTemplateObjeto[]>([])
   const [loading, setLoading] = useState(true)
+
+  const provedorAtivo: ProvedorWhatsApp = configSistema?.provedor_ativo || 'zapi'
 
   // Status de Conexão Z-API
   const [statusConexao, setStatusConexao] = useState<StatusZApiResultado | null>(null)
@@ -144,19 +166,42 @@ export const WhatsAppPage: React.FC = () => {
     }
   }, [])
 
+  const carregarMetaTemplates = async () => {
+    setCarregandoMetaTemplates(true)
+    try {
+      const lista = await CoexyService.listTemplates()
+      setMetaTemplates(lista)
+    } catch {
+      // Silencioso caso canal/waba_id ainda não conectado
+    } finally {
+      setCarregandoMetaTemplates(false)
+    }
+  }
+
   const carregarTudo = async () => {
     setLoading(true)
     try {
-      const [objs, pesqs, zcfg, tpls] = await Promise.all([
+      const [objs, pesqs, zcfg, tpls, sysCfg] = await Promise.all([
         dbService.getObjetos(),
         dbService.getPesquisas(),
         dbService.getConfigZApi(),
-        dbService.getMensagensTemplates()
+        dbService.getMensagensTemplates(),
+        dbService.getConfigWhatsAppSistema()
       ])
 
       setObjetos(objs)
       setPesquisas(pesqs)
       setTemplates(tpls)
+
+      if (sysCfg) {
+        setConfigSistema(sysCfg)
+        setMigrationPendente(false)
+        if (sysCfg.coexy_waba_id && sysCfg.coexy_channel_token_configurado) {
+          carregarMetaTemplates()
+        }
+      } else {
+        setMigrationPendente(true)
+      }
 
       if (objs.length > 0) {
         setObjetoSelecionadoMsg(objs[0].id)
@@ -189,6 +234,19 @@ export const WhatsAppPage: React.FC = () => {
     }
   }
 
+  const handleTrocarProvedor = async (novo: ProvedorWhatsApp) => {
+    try {
+      const atualizado = await CoexyService.setProvedorAtivo(novo)
+      setConfigSistema(atualizado)
+    } catch {
+      const atualizado = await dbService.setProvedorWhatsAppAtivo(novo)
+      setConfigSistema(atualizado)
+    }
+    if (novo === 'coexy') {
+      carregarMetaTemplates()
+    }
+  }
+
   // --- GERENCIAMENTO DE CONEXÃO & QR CODE ---
   const consultarStatus = async (cfg?: ConfigZApi) => {
     const config = cfg || configZApi
@@ -215,6 +273,10 @@ export const WhatsAppPage: React.FC = () => {
   }
 
   const gerarQrCode = async () => {
+    if (provedorAtivo !== 'zapi') {
+      setQrErro('Z-API está bloqueada porque Meta Oficial (Coexy) é a API ativa na aba Geral.')
+      return
+    }
     if (!configZApi || !ZApiService.isConfigValida(configZApi)) {
       alert('Preencha e salve suas credenciais da Z-API (Instance ID, Token e Client-Token) antes de gerar o QR Code.')
       return
@@ -285,6 +347,7 @@ export const WhatsAppPage: React.FC = () => {
   }
 
   const handleReiniciarInstancia = async () => {
+    if (provedorAtivo !== 'zapi') return
     if (!configZApi || !ZApiService.isConfigValida(configZApi)) return
     if (!confirm('Deseja reiniciar a instância na Z-API? Isso reestabelece a conexão sem deslogar o aparelho.')) return
 
@@ -305,6 +368,7 @@ export const WhatsAppPage: React.FC = () => {
   }
 
   const handleDesconectarInstancia = async () => {
+    if (provedorAtivo !== 'zapi') return
     if (!configZApi || !ZApiService.isConfigValida(configZApi)) return
     if (!confirm('Tem certeza de que deseja desconectar o WhatsApp da instância? Será necessário ler o QR Code novamente para reconectar.')) return
 
@@ -464,6 +528,7 @@ export const WhatsAppPage: React.FC = () => {
 
   // Configura Webhook da Z-API com a URL da Edge Function Supabase
   const handleConfigurarWebhookAutomatico = async () => {
+    if (provedorAtivo !== 'zapi') return
     if (!configZApi || !ZApiService.isConfigValida(configZApi)) {
       alert('Preencha e salve suas credenciais da Z-API antes de configurar o webhook.')
       return
@@ -544,6 +609,24 @@ export const WhatsAppPage: React.FC = () => {
     const txtPadrao = tplPadrao?.mensagem || `Olá, {{primeiro_nome}}! Sua opinião sobre a ${obj?.nome || 'nossa corrida'} é fundamental. Responda no link oficial: {{link}}`
     setMensagemNovaCampanha(txtPadrao)
 
+    if (provedorAtivo === 'coexy') {
+      const primeiroAprovado = metaTemplates.find(t => t.status === 'APPROVED')
+      if (primeiroAprovado) {
+        setCoexyTplNameNova(primeiroAprovado.name)
+        setCoexyTplLangNova(primeiroAprovado.language)
+        const vars = CoexyService.extrairVariaveisBody(primeiroAprovado)
+        setCoexyTplParamsNova(
+          vars.map(v => ({ index: v.index, parameterName: v.parameterName, source: v.sugestaoSource }))
+        )
+      } else {
+        setCoexyTplNameNova('')
+        setCoexyTplParamsNova([])
+      }
+      if (metaTemplates.length === 0) {
+        carregarMetaTemplates()
+      }
+    }
+
     setModalNovaCampanhaOpen(true)
   }
 
@@ -556,9 +639,22 @@ export const WhatsAppPage: React.FC = () => {
       alert('Selecione a pesquisa vinculada.')
       return
     }
-    if (!mensagemNovaCampanha.trim()) {
+    if (provedorAtivo === 'zapi' && !mensagemNovaCampanha.trim()) {
       alert('Escreva o texto da mensagem.')
       return
+    }
+    if (provedorAtivo === 'coexy' && !coexyTplNameNova) {
+      alert('Selecione um Template aprovado pela Meta para a campanha Coexy.')
+      return
+    }
+
+    let textoCampanha = mensagemNovaCampanha
+    if (provedorAtivo === 'coexy') {
+      const tplSelecionado = metaTemplates.find(
+        t => t.name === coexyTplNameNova && t.language === coexyTplLangNova
+      )
+      const bodyTxt = tplSelecionado?.components?.find(c => c.type === 'BODY')?.text
+      textoCampanha = bodyTxt || `[Template Meta: ${coexyTplNameNova}]`
     }
 
     setSalvandoCampanha(true)
@@ -574,9 +670,13 @@ export const WhatsAppPage: React.FC = () => {
         objeto_id: objetoDisparo,
         pesquisa_id: pesquisaNovaCampanhaId,
         nome: nomeNovaCampanha.trim(),
-        mensagem_texto: mensagemNovaCampanha,
+        mensagem_texto: textoCampanha,
         filtro_publico: filtroPublicoNovaCampanha,
         perfil_seguranca: perfilSegurancaNovaCampanha,
+        provedor: provedorAtivo,
+        coexy_template_name: provedorAtivo === 'coexy' ? coexyTplNameNova : null,
+        coexy_template_language: provedorAtivo === 'coexy' ? coexyTplLangNova : null,
+        coexy_template_params: provedorAtivo === 'coexy' ? coexyTplParamsNova : [],
         status: iniciarDisparo ? 'enviando' : 'rascunho',
         total_destinatarios: destCount,
         enviados_count: 0,
@@ -799,17 +899,90 @@ export const WhatsAppPage: React.FC = () => {
       alert('Informe um número de telefone com DDD para testar.')
       return
     }
-    if (!configZApi || !ZApiService.isConfigValida(configZApi)) {
-      alert('Configure e conecte suas credenciais da Z-API antes de disparar.')
-      return
-    }
 
     setEnviandoTeste(true)
     setFeedbackTeste(null)
     try {
-      const res = await ZApiService.enviarTexto(configZApi, telefoneTeste, previewMensagemReal)
+      if (provedorAtivo === 'coexy') {
+        if (!CoexyService.isCanalPronto(configSistema)) {
+          setFeedbackTeste({
+            sucesso: false,
+            msg: 'Canal Coexy não está ativo. Conecte o WhatsApp na aba Meta Oficial (Coexy).',
+          })
+          return
+        }
+
+        const janela24h = await dbService.isContatoJanela24hAberta(telefoneTeste)
+        const tplName = campanhaAtiva?.coexy_template_name
+        const tplLang = campanhaAtiva?.coexy_template_language || 'pt_BR'
+
+        if (tplName) {
+          const tplObj = metaTemplates.find(t => t.name === tplName && t.language === tplLang)
+          const obj = objetos.find(o => o.id === objetoDisparo)
+          const atletaExemplo = {
+            id: 'teste',
+            objeto_id: objetoDisparo,
+            nome: 'Atleta Teste',
+            cpf: null,
+            telefone: telefoneTeste,
+            email: null,
+            dados_extras: { peito: '1042', distancia: '5KM' },
+          }
+          const bodyParameters = tplObj
+            ? CoexyService.montarParametrosTemplate(
+                tplObj,
+                campanhaAtiva?.coexy_template_params || [],
+                atletaExemplo,
+                linkPesquisaDisparoAtiva,
+                obj?.nome || 'Corrida de Rua',
+              )
+            : []
+
+          const res = await CoexyService.enviarMensagem({
+            telefone: telefoneTeste,
+            modo: 'template',
+            template: { name: tplName, language: tplLang, bodyParameters },
+            registrarLog: false,
+          })
+          setFeedbackTeste({
+            sucesso: res.sucesso,
+            msg: res.sucesso
+              ? 'Template de teste enviado via Meta Oficial (Coexy)!'
+              : res.erro || 'Falha no envio Coexy.',
+          })
+        } else if (janela24h) {
+          const res = await CoexyService.enviarMensagem({
+            telefone: telefoneTeste,
+            modo: 'text',
+            textBody: previewMensagemReal,
+            registrarLog: false,
+          })
+          setFeedbackTeste({
+            sucesso: res.sucesso,
+            msg: res.sucesso
+              ? 'Mensagem de teste enviada dentro da janela de 24h via Coexy!'
+              : res.erro || 'Falha no envio Coexy.',
+          })
+        } else {
+          setFeedbackTeste({
+            sucesso: false,
+            msg: 'Para enviar texto livre via Meta Oficial (Coexy), envie primeiro uma mensagem para o número oficial para abrir a janela de 24h, ou teste uma campanha vinculada a um Template aprovado.',
+          })
+        }
+        return
+      }
+
+      if (!configZApi || !ZApiService.isConfigValida(configZApi)) {
+        setFeedbackTeste({
+          sucesso: false,
+          msg: 'Configure e conecte suas credenciais na aba Z-API antes de disparar.',
+        })
+        return
+      }
+
+      const res = await ZApiService.enviarTexto(configZApi, telefoneTeste, previewMensagemReal, provedorAtivo)
       if (res.sucesso) {
-        setFeedbackTeste({ sucesso: true, msg: 'Mensagem de teste enviada com sucesso para o seu WhatsApp!' })
+        setFeedbackTeste({ sucesso: true, msg: 'Mensagem de teste enviada com sucesso pela Z-API!' })
       } else {
         setFeedbackTeste({ sucesso: false, msg: res.erro || 'Falha no envio.' })
       }
@@ -821,19 +994,31 @@ export const WhatsAppPage: React.FC = () => {
   }
 
   const handleIniciarDisparoEmLote = async (campanhaAlvo?: CampanhaDisparo) => {
-    if (!ZApiService.isConfigValida(configZApi)) {
-      alert('Por favor, configure as credenciais da Z-API antes de iniciar o envio.')
-      setTabAtiva('conexao')
-      return
-    }
+    const camp = campanhaAlvo || campanhaAtiva
 
-    if (!statusConexao?.connected) {
-      if (!confirm('Atenção: A instância da Z-API pode não estar conectada ao WhatsApp no momento. Deseja tentar enviar mesmo assim?')) {
+    if (provedorAtivo === 'coexy') {
+      if (!CoexyService.isCanalPronto(configSistema)) {
+        alert('Canal Coexy não está conectado/ativo. Conclua a conexão na aba Meta Oficial (Coexy).')
+        setTabAtiva('coexy')
         return
       }
-    }
+      if (!camp?.coexy_template_name) {
+        alert('A API ativa é Meta Oficial (Coexy), que exige um Template aprovado para disparos em massa. Crie uma nova onda vinculando um Template Meta aprovado.')
+        return
+      }
+    } else {
+      if (!ZApiService.isConfigValida(configZApi)) {
+        alert('Por favor, configure as credenciais da Z-API antes de iniciar o envio.')
+        setTabAtiva('zapi')
+        return
+      }
 
-    const camp = campanhaAlvo || campanhaAtiva
+      if (!statusConexao?.connected) {
+        if (!confirm('Atenção: A instância da Z-API pode não estar conectada ao WhatsApp no momento. Deseja tentar enviar mesmo assim?')) {
+          return
+        }
+      }
+    }
 
     let listaAptos: ParticipanteComStatus[] = []
     if (camp) {
@@ -856,10 +1041,24 @@ export const WhatsAppPage: React.FC = () => {
     const perfil = PERFIS_SEGURANCA[perfilId] || PERFIS_SEGURANCA.moderado
     setPerfilExecutando(perfilId)
 
-    const tempoEst = calcularTempoEstimado(listaAptos.length, perfilId)
+    const tempoEst = provedorAtivo === 'coexy'
+      ? `~${Math.max(1, Math.ceil((listaAptos.length * 0.85) / 60))} min (Meta Oficial)`
+      : calcularTempoEstimado(listaAptos.length, perfilId)
 
-    if (!confirm(`Confirmar disparo para ${listaAptos.length} participantes da ${alvoDesc}?\n\nPerfil de Segurança: ${perfil.titulo} (${perfil.delayTexto})\nTempo Estimado: ${tempoEst}\nLink que será enviado: ${linkPesquisaDisparoAtiva}`)) {
+    if (!confirm(`Confirmar disparo via ${provedorAtivo === 'coexy' ? 'Meta Oficial (Coexy)' : 'Z-API'} para ${listaAptos.length} participantes da ${alvoDesc}?\n\nTempo Estimado: ${tempoEst}`)) {
       return
+    }
+
+    let tplMetaObj: MetaTemplate | undefined
+    if (provedorAtivo === 'coexy' && camp?.coexy_template_name) {
+      let listaTpls = metaTemplates
+      if (listaTpls.length === 0) {
+        listaTpls = await CoexyService.listTemplates().catch(() => [])
+        setMetaTemplates(listaTpls)
+      }
+      tplMetaObj = listaTpls.find(
+        t => t.name === camp.coexy_template_name && (!camp.coexy_template_language || t.language === camp.coexy_template_language)
+      )
     }
 
     setCancelarLote(false)
@@ -881,57 +1080,100 @@ export const WhatsAppPage: React.FC = () => {
       }
 
       const p = lista[i]
-      const msgTexto = camp?.mensagem_texto || mensagemCustomizadaDisparo
-      const msg = ZApiService.personalizarMensagem(
-        msgTexto,
-        p,
-        linkPesquisaDisparoAtiva,
-        obj?.nome || 'Corrida'
-      )
 
       try {
-        const res = await ZApiService.enviarTexto(configZApi!, p.telefone!, msg)
-        if (res.sucesso) {
-          await dbService.registrarDisparo({
+        let envioOk = false
+        if (provedorAtivo === 'coexy' && camp?.coexy_template_name) {
+          const bodyParameters = tplMetaObj
+            ? CoexyService.montarParametrosTemplate(
+                tplMetaObj,
+                camp.coexy_template_params || [],
+                p,
+                linkPesquisaDisparoAtiva,
+                obj?.nome || 'Corrida'
+              )
+            : []
+
+          const res = await CoexyService.enviarMensagem({
+            telefone: p.telefone!,
+            modo: 'template',
             participanteId: p.id,
             pesquisaId: pesquisaDisparoId,
             objetoId: objetoDisparo,
-            telefone: p.telefone!,
-            status: 'enviado',
-            campanhaId: camp?.id,
-            messageId: res.messageId,
-            zaapId: res.zaapId
+            campanhaId: camp.id,
+            idempotencyKey: `${camp.id}_${p.id}`,
+            template: {
+              name: camp.coexy_template_name,
+              language: camp.coexy_template_language || 'pt_BR',
+              bodyParameters,
+            },
+            registrarLog: true,
           })
-          p.ja_notificado = true
-          p.notificado_em = new Date().toISOString()
+          envioOk = res.sucesso
+          if (res.sucesso) {
+            p.ja_notificado = true
+            p.notificado_em = new Date().toISOString()
+          } else if (res.rateLimited && res.retryAfter) {
+            await new Promise(r => setTimeout(r, (res.retryAfter || 10) * 1000))
+          }
         } else {
+          const msgTexto = camp?.mensagem_texto || mensagemCustomizadaDisparo
+          const msg = ZApiService.personalizarMensagem(
+            msgTexto,
+            p,
+            linkPesquisaDisparoAtiva,
+            obj?.nome || 'Corrida'
+          )
+
+          const res = await ZApiService.enviarTexto(configZApi!, p.telefone!, msg, provedorAtivo)
+          envioOk = res.sucesso
+          if (res.sucesso) {
+            await dbService.registrarDisparo({
+              participanteId: p.id,
+              pesquisaId: pesquisaDisparoId,
+              objetoId: objetoDisparo,
+              telefone: p.telefone!,
+              status: 'enviado',
+              provedor: 'zapi',
+              campanhaId: camp?.id,
+              messageId: res.messageId,
+              zaapId: res.zaapId
+            })
+            p.ja_notificado = true
+            p.notificado_em = new Date().toISOString()
+          } else {
+            await dbService.registrarDisparo({
+              participanteId: p.id,
+              pesquisaId: pesquisaDisparoId,
+              objetoId: objetoDisparo,
+              telefone: p.telefone!,
+              status: 'erro',
+              provedor: 'zapi',
+              campanhaId: camp?.id,
+              erro: res.erro || 'Falha no envio Z-API'
+            })
+          }
+        }
+
+        setProgressoLote(prev => ({
+          ...prev,
+          atual: i + 1,
+          enviados: envioOk ? prev.enviados + 1 : prev.enviados,
+          erros: envioOk ? prev.erros : prev.erros + 1
+        }))
+      } catch (err: any) {
+        if (provedorAtivo === 'zapi') {
           await dbService.registrarDisparo({
             participanteId: p.id,
             pesquisaId: pesquisaDisparoId,
             objetoId: objetoDisparo,
             telefone: p.telefone!,
             status: 'erro',
-            campanhaId: camp?.id,
-            erro: res.erro || 'Falha no envio Z-API'
-          })
+            provedor: 'zapi',
+            campanhaId: campanhaAtiva?.id,
+            erro: err?.message || 'Exceção ao disparar'
+          }).catch(() => {})
         }
-
-        setProgressoLote(prev => ({
-          ...prev,
-          atual: i + 1,
-          enviados: res.sucesso ? prev.enviados + 1 : prev.enviados,
-          erros: res.sucesso ? prev.erros : prev.erros + 1
-        }))
-      } catch (err: any) {
-        await dbService.registrarDisparo({
-          participanteId: p.id,
-          pesquisaId: pesquisaDisparoId,
-          objetoId: objetoDisparo,
-          telefone: p.telefone!,
-          status: 'erro',
-          campanhaId: campanhaAtiva?.id,
-          erro: err?.message || 'Exceção ao disparar'
-        }).catch(() => {})
 
         setProgressoLote(prev => ({
           ...prev,
@@ -940,19 +1182,23 @@ export const WhatsAppPage: React.FC = () => {
         }))
       }
 
-      // Intervalo de segurança anti-bloqueio com perfil dinâmico e resfriamento
+      // Pausa entre envios
       if (i < lista.length - 1 && !cancelarLote) {
-        const enviadosAteAgora = i + 1
-        if (perfil.tamanhoLote < 9999 && enviadosAteAgora % perfil.tamanhoLote === 0 && perfil.tempoDescansoSegundos > 0) {
-          for (let seg = perfil.tempoDescansoSegundos; seg > 0; seg--) {
-            if (cancelarLote) break
-            setStatusResfriamento({ emPausa: true, segundosRestantes: seg })
-            await new Promise(r => setTimeout(r, 1000))
-          }
-          setStatusResfriamento({ emPausa: false, segundosRestantes: 0 })
+        if (provedorAtivo === 'coexy') {
+          await new Promise(r => setTimeout(r, 750))
         } else {
-          const delayRandom = Math.floor(Math.random() * (perfil.maxDelay - perfil.minDelay + 1)) + perfil.minDelay
-          await new Promise(r => setTimeout(r, delayRandom))
+          const enviadosAteAgora = i + 1
+          if (perfil.tamanhoLote < 9999 && enviadosAteAgora % perfil.tamanhoLote === 0 && perfil.tempoDescansoSegundos > 0) {
+            for (let seg = perfil.tempoDescansoSegundos; seg > 0; seg--) {
+              if (cancelarLote) break
+              setStatusResfriamento({ emPausa: true, segundosRestantes: seg })
+              await new Promise(r => setTimeout(r, 1000))
+            }
+            setStatusResfriamento({ emPausa: false, segundosRestantes: 0 })
+          } else {
+            const delayRandom = Math.floor(Math.random() * (perfil.maxDelay - perfil.minDelay + 1)) + perfil.minDelay
+            await new Promise(r => setTimeout(r, delayRandom))
+          }
         }
       }
     }
@@ -993,18 +1239,39 @@ export const WhatsAppPage: React.FC = () => {
             </div>
             <div>
               <h1 className="text-2xl md:text-3xl font-black text-foreground tracking-tight">
-                WhatsApp & Z-API
+                Configurações & Central WhatsApp
               </h1>
               <p className="text-sm text-muted-foreground mt-0.5">
-                Conecte seu WhatsApp com QR Code, configure mensagens por projeto e pesquisa, e realize disparos segmentados.
+                Escolha qual API usar (Z-API ou Meta Oficial via Coexy), configure cada uma em seu local e gerencie seus disparos.
               </p>
             </div>
           </div>
         </div>
 
-        {/* Status Rápido no Topo */}
-        <div className="flex items-center gap-2">
-          {statusConexao?.connected ? (
+        {/* Status Rápido no Topo (Exclusivo do Provedor Ativo) */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-black border ${
+            provedorAtivo === 'coexy'
+              ? 'bg-blue-500/10 text-blue-600 border-blue-500/20'
+              : 'bg-primary/10 text-primary border-primary/20'
+          }`}>
+            {provedorAtivo === 'coexy' ? <ShieldCheck className="h-3.5 w-3.5" /> : <QrCode className="h-3.5 w-3.5" />}
+            API Ativa: {provedorAtivo === 'coexy' ? 'Meta Oficial (Coexy)' : 'Z-API'}
+          </div>
+
+          {provedorAtivo === 'coexy' ? (
+            configSistema?.coexy_channel_status === 'active' ? (
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 text-xs font-bold">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                Canal Conectado {configSistema.coexy_display_phone_number ? `• ${configSistema.coexy_display_phone_number}` : ''}
+              </div>
+            ) : (
+              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-amber-500/10 text-amber-600 border border-amber-500/20 text-xs font-bold">
+                <span className="w-2 h-2 rounded-full bg-amber-500" />
+                {configSistema?.coexy_channel_status === 'disconnected' ? 'Canal Desconectado' : 'Aguardando Conexão Coexy'}
+              </div>
+            )
+          ) : statusConexao?.connected ? (
             <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 text-xs font-bold">
               <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
               WhatsApp Conectado
@@ -1015,11 +1282,18 @@ export const WhatsAppPage: React.FC = () => {
               Aguardando Conexão
             </div>
           )}
+
           <button
-            onClick={() => consultarStatus()}
+            onClick={() => {
+              if (provedorAtivo === 'coexy') {
+                CoexyService.syncStatus().then(r => setConfigSistema(r.config)).catch(() => {})
+              } else {
+                consultarStatus()
+              }
+            }}
             disabled={verificandoStatus}
             className="p-2 rounded-xl border border-border bg-card hover:bg-muted text-muted-foreground transition-colors cursor-pointer"
-            title="Atualizar status agora"
+            title="Atualizar status da API ativa"
           >
             <RefreshCw className={`h-4 w-4 ${verificandoStatus ? 'animate-spin text-primary' : ''}`} />
           </button>
@@ -1029,15 +1303,47 @@ export const WhatsAppPage: React.FC = () => {
       {/* Navegação por Abas */}
       <div className="flex items-center gap-2 border-b border-border pb-px overflow-x-auto">
         <button
-          onClick={() => setTabAtiva('conexao')}
+          onClick={() => setTabAtiva('geral')}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all cursor-pointer whitespace-nowrap ${
-            tabAtiva === 'conexao'
+            tabAtiva === 'geral'
               ? 'bg-primary text-primary-foreground shadow-sm'
               : 'text-muted-foreground hover:text-foreground hover:bg-muted/50'
           }`}
         >
-          <QrCode className="h-4 w-4" />
-          1. Conexão & QR Code
+          <Sliders className="h-4 w-4" />
+          Geral (Escolha da API)
+        </button>
+
+        <button
+          onClick={() => setTabAtiva('zapi')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all cursor-pointer whitespace-nowrap ${
+            tabAtiva === 'zapi'
+              ? 'bg-primary text-primary-foreground shadow-sm'
+              : 'text-muted-foreground hover:text-foreground hover:bg-muted/50'
+          }`}
+        >
+          {provedorAtivo === 'zapi' ? (
+            <span className="w-2 h-2 rounded-full bg-emerald-400" />
+          ) : (
+            <Lock className="h-3.5 w-3.5 opacity-60" />
+          )}
+          Z-API
+        </button>
+
+        <button
+          onClick={() => setTabAtiva('coexy')}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-sm transition-all cursor-pointer whitespace-nowrap ${
+            tabAtiva === 'coexy'
+              ? 'bg-primary text-primary-foreground shadow-sm'
+              : 'text-muted-foreground hover:text-foreground hover:bg-muted/50'
+          }`}
+        >
+          {provedorAtivo === 'coexy' ? (
+            <span className="w-2 h-2 rounded-full bg-emerald-400" />
+          ) : (
+            <Lock className="h-3.5 w-3.5 opacity-60" />
+          )}
+          Meta Oficial (Coexy)
         </button>
 
         <button
@@ -1049,7 +1355,7 @@ export const WhatsAppPage: React.FC = () => {
           }`}
         >
           <MessageSquare className="h-4 w-4" />
-          2. Mensagens por Projeto & Pesquisa
+          Mensagens
         </button>
 
         <button
@@ -1061,17 +1367,68 @@ export const WhatsAppPage: React.FC = () => {
           }`}
         >
           <Send className="h-4 w-4" />
-          3. Central de Disparos Segmentados
+          Central de Disparos
         </button>
       </div>
 
       {/* ============================================================ */}
-      {/* ABA 1: CONEXÃO & QR CODE */}
+      {/* ABA 1: GERAL (SELEÇÃO EXCLUSIVA DE PROVEDOR WHATSAPP) */}
       {/* ============================================================ */}
-      {tabAtiva === 'conexao' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+      {tabAtiva === 'geral' && (
+        <PainelGeralApis
+          configSistema={configSistema}
+          configZApi={configZApi}
+          statusZApi={statusConexao}
+          webhookZApiAtivo={Boolean(webhookStatus?.ativo)}
+          migrationPendente={migrationPendente}
+          onTrocarProvedor={handleTrocarProvedor}
+          onIrParaAba={(aba) => setTabAtiva(aba)}
+        />
+      )}
+
+      {/* ============================================================ */}
+      {/* ABA 2: Z-API (CONEXÃO & CREDENCIAIS) */}
+      {/* ============================================================ */}
+      {tabAtiva === 'zapi' && (
+        <div className="space-y-6 animate-in fade-in duration-200">
+          {provedorAtivo !== 'zapi' && (
+            <div className="p-5 rounded-3xl bg-amber-500/10 border border-amber-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="p-2.5 rounded-2xl bg-amber-500/20 text-amber-700 dark:text-amber-400 shrink-0">
+                  <Lock className="h-5 w-5" />
+                </div>
+                <div className="space-y-0.5 text-xs">
+                  <h4 className="font-black text-amber-800 dark:text-amber-300 uppercase tracking-wider">
+                    Z-API Bloqueada para Uso no Momento
+                  </h4>
+                  <p className="text-muted-foreground leading-relaxed">
+                    A API ativa no sistema atualmente é <strong>Meta Oficial (Coexy)</strong>. Você ainda pode editar e salvar credenciais aqui, mas geração de QR Code, reconexão e envios pela Z-API ficam bloqueados.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setTabAtiva('geral')}
+                  className="px-3.5 py-2 rounded-xl border border-border bg-card hover:bg-muted text-xs font-bold text-foreground cursor-pointer"
+                >
+                  Aba Geral
+                </button>
+                <button
+                  type="button"
+                  disabled={migrationPendente}
+                  onClick={() => handleTrocarProvedor('zapi')}
+                  className="px-4 py-2 rounded-xl bg-primary hover:bg-primary/90 disabled:opacity-50 text-primary-foreground text-xs font-black shadow-xs cursor-pointer"
+                >
+                  Ativar Z-API Agora
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Card do QR Code e Status ao Vivo */}
-          <div className="lg:col-span-5 bg-card border border-border rounded-3xl p-6 shadow-sm space-y-6">
+          <div className={`lg:col-span-5 bg-card border border-border rounded-3xl p-6 shadow-sm space-y-6 ${provedorAtivo !== 'zapi' ? 'opacity-75' : ''}`}>
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-lg font-black text-foreground">Conexão do Smartphone</h3>
@@ -1100,16 +1457,16 @@ export const WhatsAppPage: React.FC = () => {
                   <div className="pt-2 flex flex-wrap gap-2 justify-center">
                     <button
                       onClick={handleReiniciarInstancia}
-                      disabled={acaoInstancia !== null}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-muted text-xs font-bold text-foreground transition-colors cursor-pointer"
+                      disabled={acaoInstancia !== null || provedorAtivo !== 'zapi'}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-muted disabled:opacity-50 text-xs font-bold text-foreground transition-colors cursor-pointer"
                     >
                       <RotateCcw className={`h-3.5 w-3.5 ${acaoInstancia === 'reiniciar' ? 'animate-spin text-primary' : ''}`} />
                       Reiniciar Instância
                     </button>
                     <button
                       onClick={handleDesconectarInstancia}
-                      disabled={acaoInstancia !== null}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-destructive/20 bg-destructive/10 hover:bg-destructive/20 text-xs font-bold text-destructive transition-colors cursor-pointer"
+                      disabled={acaoInstancia !== null || provedorAtivo !== 'zapi'}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-destructive/20 bg-destructive/10 hover:bg-destructive/20 disabled:opacity-50 text-xs font-bold text-destructive transition-colors cursor-pointer"
                     >
                       <Power className="h-3.5 w-3.5" />
                       Desconectar
@@ -1131,8 +1488,8 @@ export const WhatsAppPage: React.FC = () => {
                   </div>
                   <button
                     onClick={gerarQrCode}
-                    disabled={carregandoQr}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-muted text-xs font-bold text-foreground transition-colors cursor-pointer"
+                    disabled={carregandoQr || provedorAtivo !== 'zapi'}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-border bg-card hover:bg-muted disabled:opacity-50 text-xs font-bold text-foreground transition-colors cursor-pointer"
                   >
                     <RefreshCw className={`h-3.5 w-3.5 ${carregandoQr ? 'animate-spin text-primary' : ''}`} />
                     Atualizar Imagem QR
@@ -1157,11 +1514,15 @@ export const WhatsAppPage: React.FC = () => {
                   )}
                   <button
                     onClick={gerarQrCode}
-                    disabled={carregandoQr}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-bold transition-all shadow-md cursor-pointer"
+                    disabled={carregandoQr || provedorAtivo !== 'zapi'}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary hover:bg-primary/90 disabled:opacity-50 text-primary-foreground text-xs font-bold transition-all shadow-md cursor-pointer"
                   >
                     <QrCode className={`h-4 w-4 ${carregandoQr ? 'animate-spin' : ''}`} />
-                    {carregandoQr ? 'Gerando QR Code...' : 'Gerar QR Code na Tela'}
+                    {provedorAtivo !== 'zapi'
+                      ? 'Bloqueado (Coexy Ativo)'
+                      : carregandoQr
+                      ? 'Gerando QR Code...'
+                      : 'Gerar QR Code na Tela'}
                   </button>
                 </div>
               )}
@@ -1311,8 +1672,8 @@ export const WhatsAppPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleConfigurarWebhookAutomatico}
-                  disabled={webhookConfigurando}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer shrink-0 ${
+                  disabled={webhookConfigurando || provedorAtivo !== 'zapi'}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer shrink-0 disabled:opacity-50 ${
                     webhookStatus?.ativo
                       ? 'bg-muted hover:bg-muted/80 text-foreground border border-border'
                       : 'bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white'
@@ -1331,7 +1692,27 @@ export const WhatsAppPage: React.FC = () => {
               )}
             </div>
           </div>
+          </div>
         </div>
+      )}
+
+      {/* ============================================================ */}
+      {/* ABA 3: META OFICIAL (COEXY COEXISTÊNCIA) */}
+      {/* ============================================================ */}
+      {tabAtiva === 'coexy' && (
+        <PainelCoexyConfig
+          configSistema={configSistema}
+          supabaseUrl={SUPABASE_URL_PUBLIC}
+          migrationPendente={migrationPendente}
+          onConfigAtualizada={(cfg) => {
+            setConfigSistema(cfg)
+            if (cfg.coexy_waba_id && cfg.coexy_channel_token_configurado) {
+              carregarMetaTemplates()
+            }
+          }}
+          onIrParaGeral={() => setTabAtiva('geral')}
+          onAtivarCoexy={() => handleTrocarProvedor('coexy')}
+        />
       )}
 
       {/* ============================================================ */}
@@ -1505,7 +1886,7 @@ export const WhatsAppPage: React.FC = () => {
       )}
 
       {/* ============================================================ */}
-      {/* ABA 3: CENTRAL DE CAMPANHAS & DISPAROS */}
+      {/* ABA 5: CENTRAL DE CAMPANHAS & DISPAROS */}
       {/* ============================================================ */}
       {tabAtiva === 'disparos' && (
         <div className="space-y-8">
@@ -1513,10 +1894,19 @@ export const WhatsAppPage: React.FC = () => {
           <div className="bg-card border border-border rounded-3xl p-6 shadow-sm">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-border">
               <div>
-                <h3 className="text-lg font-black text-foreground flex items-center gap-2">
-                  <Layers className="h-5 w-5 text-primary" />
-                  Central de Campanhas & Disparos
-                </h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-lg font-black text-foreground flex items-center gap-2">
+                    <Layers className="h-5 w-5 text-primary" />
+                    Central de Campanhas & Disparos
+                  </h3>
+                  <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase border ${
+                    provedorAtivo === 'coexy'
+                      ? 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20'
+                      : 'bg-primary/10 text-primary border-primary/20'
+                  }`}>
+                    Disparando exclusivamente via: {provedorAtivo === 'coexy' ? 'Meta Oficial (Coexy)' : 'Z-API'}
+                  </span>
+                </div>
                 <p className="text-xs text-muted-foreground mt-0.5">
                   Gerencie ondas de envio com rastreamento de entrega, leitura no WhatsApp e conversão em respostas.
                 </p>
@@ -1841,7 +2231,9 @@ export const WhatsAppPage: React.FC = () => {
                     {estatisticasCampanhaAtiva.enviados}
                     <span className="text-xs font-bold text-muted-foreground ml-1.5">/ {estatisticasCampanhaAtiva.total}</span>
                   </div>
-                  <p className="text-[10px] text-muted-foreground">Disparadas via Z-API</p>
+                  <p className="text-[10px] text-muted-foreground">
+                    Disparadas via {campanhaAtiva.provedor === 'coexy' ? 'Meta Oficial (Coexy)' : 'Z-API'}
+                  </p>
                 </div>
 
                 {/* 2. Entregues */}
@@ -2420,116 +2812,147 @@ export const WhatsAppPage: React.FC = () => {
                 </div>
               </div>
 
-              {/* Perfil de Segurança Anti-Bloqueio */}
-              <div className="space-y-2 pt-2 border-t border-border">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-black text-foreground flex items-center gap-1.5 uppercase tracking-wider">
-                    <ShieldCheck className="h-4 w-4 text-emerald-600" />
-                    Perfil de Segurança Anti-Bloqueio:
-                  </label>
-                  <span className="text-[11px] font-bold text-muted-foreground">
-                    Estimativa: <strong className="text-foreground">{calcularTempoEstimado(participantesDisparo.length || 0, perfilSegurancaNovaCampanha)}</strong>
-                  </span>
-                </div>
+              {provedorAtivo === 'coexy' ? (
+                <div className="space-y-4 pt-2 border-t border-border">
+                  <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-800 dark:text-emerald-300 leading-relaxed">
+                    <strong>Modo Oficial Meta (Coexy):</strong> Campanhas para atletas fora da janela de 24h exigem um <strong>Template aprovado</strong> e seguem cadência oficial segura (~80 msg/min).
+                  </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {(Object.keys(PERFIS_SEGURANCA) as PerfilSegurancaId[]).map(key => {
-                    const perfil = PERFIS_SEGURANCA[key]
-                    const Icone = perfil.icone
-                    const selecionado = perfilSegurancaNovaCampanha === key
-
-                    return (
-                      <div
-                        key={key}
-                        onClick={() => setPerfilSegurancaNovaCampanha(key)}
-                        className={`p-3 rounded-2xl border transition-all cursor-pointer space-y-1.5 flex flex-col justify-between ${
-                          selecionado
-                            ? 'bg-primary/5 border-primary ring-2 ring-primary/20 shadow-xs'
-                            : 'bg-card border-border hover:border-primary/40'
-                        }`}
-                      >
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="text-xs font-black text-foreground flex items-center gap-1">
-                              <Icone className={`h-3.5 w-3.5 ${selecionado ? 'text-primary' : 'text-muted-foreground'}`} />
-                              {perfil.titulo.split(' ')[0]}
-                            </span>
-                            <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold uppercase border ${perfil.corBadge}`}>
-                              {perfil.badgeRisco}
-                            </span>
-                          </div>
-                          <p className="text-[10px] text-muted-foreground leading-tight">
-                            Intervalo: <strong className="text-foreground">{perfil.delayTexto}</strong>
-                            {perfil.tamanhoLote < 9999 ? ' • Pausa a cada ' + perfil.tamanhoLote : ' • Sem pausas'}
-                          </p>
-                        </div>
-
-                        <div className="pt-1.5 text-[10px] font-bold text-primary flex items-center justify-between border-t border-border/50">
-                          <span>{calcularTempoEstimado(participantesDisparo.length || 100, key)}</span>
-                          <span className={selecionado ? 'font-black underline' : 'text-muted-foreground'}>
-                            {selecionado ? '✓ Ativo' : 'Selecionar'}
-                          </span>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              </div>
-
-              {/* Mensagem */}
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-extrabold text-foreground uppercase tracking-wider">
-                    Mensagem do WhatsApp:
-                  </label>
-                  <select
-                    onChange={e => {
-                      const t = templates.find(item => item.id === e.target.value)
-                      if (t) setMensagemNovaCampanha(t.mensagem)
+                  <CoexyTemplateSelector
+                    templates={metaTemplates}
+                    carregandoTemplates={carregandoMetaTemplates}
+                    onRecarregarTemplates={carregarMetaTemplates}
+                    selectedTemplateName={coexyTplNameNova}
+                    selectedTemplateLanguage={coexyTplLangNova}
+                    paramsMap={coexyTplParamsNova}
+                    onSelectTemplate={(tpl) => {
+                      setCoexyTplNameNova(tpl.name)
+                      setCoexyTplLangNova(tpl.language)
+                      const vars = CoexyService.extrairVariaveisBody(tpl)
+                      setCoexyTplParamsNova(
+                        vars.map(v => ({ index: v.index, parameterName: v.parameterName, source: v.sugestaoSource }))
+                      )
                     }}
-                    className="text-xs border border-border rounded-lg px-2 py-1 bg-background text-muted-foreground cursor-pointer"
-                  >
-                    <option value="">Carregar de Modelo...</option>
-                    {templates.filter(t => t.objeto_id === objetoDisparo).map(tpl => (
-                      <option key={tpl.id} value={tpl.id}>{tpl.titulo}</option>
-                    ))}
-                  </select>
+                    onChangeParamsMap={setCoexyTplParamsNova}
+                    participantePreview={participantesDisparo[0]}
+                    linkPesquisaPreview={linkPesquisaDisparoAtiva}
+                    nomeCorridaPreview={objetos.find(o => o.id === objetoDisparo)?.nome || 'Corrida'}
+                  />
                 </div>
-                <textarea
-                  value={mensagemNovaCampanha}
-                  onChange={e => setMensagemNovaCampanha(e.target.value)}
-                  rows={4}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20 leading-relaxed font-sans"
-                />
-                <div className="flex flex-wrap gap-1.5 pt-1">
-                  <span className="text-[11px] text-muted-foreground self-center mr-1">Tags permitidas:</span>
-                  {['{{primeiro_nome}}', '{{nome}}', '{{corrida}}', '{{link}}', '{{distancia}}', '{{peito}}'].map(tag => (
-                    <button
-                      key={tag}
-                      type="button"
-                      onClick={() => setMensagemNovaCampanha(prev => prev + ' ' + tag)}
-                      className="px-2 py-0.5 rounded-md bg-muted hover:bg-muted/80 text-[10px] font-mono text-foreground border border-border cursor-pointer transition-colors"
-                    >
-                      + {tag}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              ) : (
+                <>
+                  {/* Perfil de Segurança Anti-Bloqueio */}
+                  <div className="space-y-2 pt-2 border-t border-border">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-black text-foreground flex items-center gap-1.5 uppercase tracking-wider">
+                        <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                        Perfil de Segurança Anti-Bloqueio:
+                      </label>
+                      <span className="text-[11px] font-bold text-muted-foreground">
+                        Estimativa: <strong className="text-foreground">{calcularTempoEstimado(participantesDisparo.length || 0, perfilSegurancaNovaCampanha)}</strong>
+                      </span>
+                    </div>
 
-              {/* Preview Real */}
-              <div className="space-y-1.5">
-                <label className="text-[11px] font-bold text-muted-foreground uppercase">
-                  Preview do Balão WhatsApp:
-                </label>
-                <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-foreground font-sans leading-relaxed whitespace-pre-wrap">
-                  {ZApiService.personalizarMensagem(
-                    mensagemNovaCampanha,
-                    participantesDisparo[0] || ({ id: '1', nome: 'Atleta Exemplo' } as any),
-                    linkPesquisaDisparoAtiva,
-                    objetos.find(o => o.id === objetoDisparo)?.nome || 'Corrida'
-                  )}
-                </div>
-              </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                      {(Object.keys(PERFIS_SEGURANCA) as PerfilSegurancaId[]).map(key => {
+                        const perfil = PERFIS_SEGURANCA[key]
+                        const Icone = perfil.icone
+                        const selecionado = perfilSegurancaNovaCampanha === key
+
+                        return (
+                          <div
+                            key={key}
+                            onClick={() => setPerfilSegurancaNovaCampanha(key)}
+                            className={`p-3 rounded-2xl border transition-all cursor-pointer space-y-1.5 flex flex-col justify-between ${
+                              selecionado
+                                ? 'bg-primary/5 border-primary ring-2 ring-primary/20 shadow-xs'
+                                : 'bg-card border-border hover:border-primary/40'
+                            }`}
+                          >
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-xs font-black text-foreground flex items-center gap-1">
+                                  <Icone className={`h-3.5 w-3.5 ${selecionado ? 'text-primary' : 'text-muted-foreground'}`} />
+                                  {perfil.titulo.split(' ')[0]}
+                                </span>
+                                <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold uppercase border ${perfil.corBadge}`}>
+                                  {perfil.badgeRisco}
+                                </span>
+                              </div>
+                              <p className="text-[10px] text-muted-foreground leading-tight">
+                                Intervalo: <strong className="text-foreground">{perfil.delayTexto}</strong>
+                                {perfil.tamanhoLote < 9999 ? ' • Pausa a cada ' + perfil.tamanhoLote : ' • Sem pausas'}
+                              </p>
+                            </div>
+
+                            <div className="pt-1.5 text-[10px] font-bold text-primary flex items-center justify-between border-t border-border/50">
+                              <span>{calcularTempoEstimado(participantesDisparo.length || 100, key)}</span>
+                              <span className={selecionado ? 'font-black underline' : 'text-muted-foreground'}>
+                                {selecionado ? '✓ Ativo' : 'Selecionar'}
+                              </span>
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Mensagem */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label className="text-xs font-extrabold text-foreground uppercase tracking-wider">
+                        Mensagem do WhatsApp:
+                      </label>
+                      <select
+                        onChange={e => {
+                          const t = templates.find(item => item.id === e.target.value)
+                          if (t) setMensagemNovaCampanha(t.mensagem)
+                        }}
+                        className="text-xs border border-border rounded-lg px-2 py-1 bg-background text-muted-foreground cursor-pointer"
+                      >
+                        <option value="">Carregar de Modelo...</option>
+                        {templates.filter(t => t.objeto_id === objetoDisparo).map(tpl => (
+                          <option key={tpl.id} value={tpl.id}>{tpl.titulo}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <textarea
+                      value={mensagemNovaCampanha}
+                      onChange={e => setMensagemNovaCampanha(e.target.value)}
+                      rows={4}
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-border bg-background text-sm text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20 leading-relaxed font-sans"
+                    />
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <span className="text-[11px] text-muted-foreground self-center mr-1">Tags permitidas:</span>
+                      {['{{primeiro_nome}}', '{{nome}}', '{{corrida}}', '{{link}}', '{{distancia}}', '{{peito}}'].map(tag => (
+                        <button
+                          key={tag}
+                          type="button"
+                          onClick={() => setMensagemNovaCampanha(prev => prev + ' ' + tag)}
+                          className="px-2 py-0.5 rounded-md bg-muted hover:bg-muted/80 text-[10px] font-mono text-foreground border border-border cursor-pointer transition-colors"
+                        >
+                          + {tag}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Preview Real */}
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-bold text-muted-foreground uppercase">
+                      Preview do Balão WhatsApp:
+                    </label>
+                    <div className="p-3.5 rounded-2xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-foreground font-sans leading-relaxed whitespace-pre-wrap">
+                      {ZApiService.personalizarMensagem(
+                        mensagemNovaCampanha,
+                        participantesDisparo[0] || ({ id: '1', nome: 'Atleta Exemplo' } as any),
+                        linkPesquisaDisparoAtiva,
+                        objetos.find(o => o.id === objetoDisparo)?.nome || 'Corrida'
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
 
               {/* Ações */}
               <div className="flex items-center justify-end gap-3 pt-4 border-t border-border">
